@@ -1,0 +1,170 @@
+# ============================================
+# CI/CD: Deploy to GCP (Cloud Run)
+# ============================================
+# Triggers:
+#   - Push to main      → Deploy to PROD
+#   - Push to staging    → Deploy to STAGING
+#   - Push to develop    → Deploy to DEV
+
+name: Deploy to GCP
+
+on:
+  push:
+    branches: [main, staging, develop]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options: [dev, staging, prod]
+
+concurrency:
+  group: gcp-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GCP_REGION: us-central1
+  PROJECT_NAME: devops-assignment
+
+jobs:
+  # --- Step 1: Determine Environment ---
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+    steps:
+      - id: env
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
+          elif [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            echo "environment=prod" >> $GITHUB_OUTPUT
+          elif [ "${{ github.ref }}" == "refs/heads/staging" ]; then
+            echo "environment=staging" >> $GITHUB_OUTPUT
+          else
+            echo "environment=dev" >> $GITHUB_OUTPUT
+          fi
+
+  # --- Step 2: Build & Push Docker Images ---
+  build:
+    needs: setup
+    runs-on: ubuntu-latest
+    environment: ${{ needs.setup.outputs.environment }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev
+
+      - name: Build & Push images
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          IMAGE_TAG: ${{ github.sha }}
+          ENV: ${{ needs.setup.outputs.environment }}
+          REGISTRY: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.PROJECT_NAME }}-${{ needs.setup.outputs.environment }}
+        run: |
+          # Backend
+          docker build -f docker/backend.Dockerfile \
+            -t $REGISTRY/backend:$IMAGE_TAG \
+            -t $REGISTRY/backend:latest \
+            .
+          docker push $REGISTRY/backend --all-tags
+
+          # Frontend
+          BACKEND_URL="${{ secrets.BACKEND_URL }}"
+          docker build -f docker/frontend.Dockerfile \
+            --build-arg NEXT_PUBLIC_API_URL=$BACKEND_URL \
+            -t $REGISTRY/frontend:$IMAGE_TAG \
+            -t $REGISTRY/frontend:latest \
+            .
+          docker push $REGISTRY/frontend --all-tags
+
+  # --- Step 3: Deploy with Terraform ---
+  deploy:
+    needs: [setup, build]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.setup.outputs.environment }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      - name: Terraform Init
+        working-directory: terraform/gcp
+        run: |
+          ENV=${{ needs.setup.outputs.environment }}
+          terraform init \
+            -backend-config="prefix=gcp/$ENV/terraform/state"
+
+      - name: Terraform Plan
+        working-directory: terraform/gcp
+        env:
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          ENV=${{ needs.setup.outputs.environment }}
+          terraform plan \
+            -var-file=environments/$ENV/$ENV.tfvars \
+            -out=tfplan
+
+      - name: Terraform Apply
+        working-directory: terraform/gcp
+        env:
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+        run: terraform apply -auto-approve tfplan
+
+  # --- Step 4: Smoke Test ---
+  smoke-test:
+    needs: [setup, deploy]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.setup.outputs.environment }}
+
+    steps:
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Health check
+        env:
+          ENV: ${{ needs.setup.outputs.environment }}
+        run: |
+          BACKEND_URL=$(gcloud run services describe $PROJECT_NAME-backend-$ENV \
+            --region=$GCP_REGION --format='value(status.url)')
+
+          FRONTEND_URL=$(gcloud run services describe $PROJECT_NAME-frontend-$ENV \
+            --region=$GCP_REGION --format='value(status.url)')
+
+          echo "Testing backend health at $BACKEND_URL..."
+          curl -sf "$BACKEND_URL/api/health" | jq .
+
+          echo "Testing frontend at $FRONTEND_URL..."
+          curl -sf "$FRONTEND_URL/" > /dev/null
+
+          echo "✅ All smoke tests passed!"
